@@ -10,7 +10,7 @@ PC side only. Stdlib only (Windows Python 3.10+).
   Do NOT port-forward this to the public internet.
 """
 import json, os, secrets, socket, sys, threading, time
-import urllib.request, urllib.error, urllib.parse, webbrowser
+import urllib.request, urllib.error, urllib.parse, webbrowser, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 
@@ -26,7 +26,7 @@ APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "froz
 CONFIG = os.path.join(APP_DIR, "strata-link-config.json")
 STRATA = os.environ.get("STRATA_BASE", "http://127.0.0.1:18500")
 PORT = int(os.environ.get("STRATA_LINK_PORT", "18501"))
-VERSION = "0.2.0"
+VERSION = "0.2.0"  # replaced by CI with the release version
 
 # ---------------------------------------------------------------- config
 def load_config():
@@ -294,17 +294,8 @@ class H(BaseHTTPRequestHandler):
                 return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
             # Default screen = Strata's own UI. Fall back to the Link UI
             # only if Strata does not serve a web page at its root.
-            try:
-                key = find_strata_key()
-                hdrs = {"Authorization": "Bearer " + key} if key else {}
-                up = urllib.request.urlopen(
-                    urllib.request.Request(STRATA + "/", headers=hdrs), timeout=10)
-                ctype = up.headers.get("Content-Type", "")
-                up.close()
-                if "text/html" in ctype:
-                    return self.proxy(urllib.parse.urlparse("/s/"))
-            except Exception:
-                pass
+            if self.ui_base():
+                return self.proxy(urllib.parse.urlparse("/s/"))
             return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
         if self.path == "/manifest.webmanifest":
             return self.send_bytes(200, MANIFEST, "application/manifest+json")
@@ -329,21 +320,42 @@ class H(BaseHTTPRequestHandler):
                                          "model": model, "health": health})
         return self.send_bytes(404, {"error": "not found"})
 
+    UI_BASE = None  # detected: desktop app host (8791) or engine server
+
+    def ui_base(self):
+        if type(self).UI_BASE:
+            return type(self).UI_BASE
+        for base in ("http://127.0.0.1:8791", STRATA):
+            try:
+                req = urllib.request.Request(base + "/",
+                                             headers={"Host": "localhost"})
+                up = urllib.request.urlopen(req, timeout=5)
+                ctype = up.headers.get("Content-Type", ""); up.close()
+                if "text/html" in ctype:
+                    type(self).UI_BASE = base
+                    return base
+            except Exception:
+                continue
+        return None
+
     def proxy(self, parsed, body=None):
-        """Authenticated reverse proxy to Strata's own web UI/API, as-is."""
+        """Authenticated reverse proxy to Strata's own web UI, as-is."""
         if not self.authed():
             return self.send_bytes(401, {"error": "pairing required"})
         path = parsed.path[2:] or "/"
         if parsed.query:
             path += "?" + parsed.query
-        key = find_strata_key()
-        headers = {"Accept-Encoding": "identity"}
+        base = self.ui_base() or STRATA
+        key = find_strata_key() if base == STRATA else None
+        # Strata's app host only answers Host=localhost and rejects foreign
+        # Origin headers; present as a local script (no Origin forwarded).
+        headers = {"Accept-Encoding": "identity", "Host": "localhost"}
         for h in ("Content-Type", "Accept"):
             if self.headers.get(h):
                 headers[h] = self.headers[h]
         if key:
             headers["Authorization"] = "Bearer " + key
-        req = urllib.request.Request(STRATA + path, method=self.command,
+        req = urllib.request.Request(base + path, method=self.command,
                                      data=body, headers=headers)
         try:
             up = urllib.request.urlopen(req, timeout=900)
@@ -460,8 +472,6 @@ if __name__ == "__main__":
         print(f"   http://{ip}:{PORT}/{tag}")
     print(f"   http://127.0.0.1:{PORT}/  (このPC用)")
     print(" 注意: ルーターのポート開放はしないで。外からはTailscale経由だけ。")
-    print(f" QR接続ページ: http://127.0.0.1:{PORT}/qr （自動で開く）")
-    if not os.environ.get("STRATA_LINK_NO_BROWSER"):
-        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/qr")).start()
+    print(f" QR接続ページ: http://127.0.0.1:{PORT}/qr （トレイアイコンからも開ける）")
     print("=" * 56)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
