@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Strata Link - phone remote for a home Strata instance.
+
+PC side only. Stdlib only (Windows Python 3.10+).
+- Serves an installable mobile web app (PWA) for Android.
+- Proxies chat / status / load / unload to Strata at 127.0.0.1:18500.
+- Strata's own API key is discovered locally and never sent to the phone.
+- Phone access is gated by a pairing code -> long token (cookie).
+- Intended transport: Tailscale (phone + PC on same tailnet).
+  Do NOT port-forward this to the public internet.
+"""
+import json, os, secrets, socket, sys, threading, time
+import urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(HERE, "strata-link-config.json")
+STRATA = os.environ.get("STRATA_BASE", "http://127.0.0.1:18500")
+PORT = int(os.environ.get("STRATA_LINK_PORT", "18501"))
+
+# ---------------------------------------------------------------- config
+def load_config():
+    if os.path.exists(CONFIG):
+        try:
+            return json.load(open(CONFIG, encoding="utf-8"))
+        except Exception:
+            pass
+    cfg = {"token": secrets.token_urlsafe(32), "pair_code": f"{secrets.randbelow(1000000):06d}"}
+    json.dump(cfg, open(CONFIG, "w", encoding="utf-8"), indent=2)
+    return cfg
+
+CFG = load_config()
+
+# ---------------------------------------------------------------- strata key
+_key_cache = {"key": None, "at": 0}
+
+def find_strata_key():
+    if _key_cache["key"] and time.time() - _key_cache["at"] < 300:
+        return _key_cache["key"]
+    home = os.path.expanduser("~")
+    roots = [os.path.join(home, ".strata"), os.path.join(home, "Documents", "Strata"),
+             os.path.join(home, "AppData", "Local", "Programs", "Strata"),
+             os.path.join(home, "AppData", "Roaming", "Strata"),
+             os.path.join(home, "AppData", "Local", "Strata")]
+    cands = []
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if d not in ("Models", "packs", "Workspace", "python", "node")]
+            if dp.count(os.sep) - root.count(os.sep) > 3:
+                dn[:] = []
+            for name in fn:
+                if not name.endswith(".json") or name == "state.json":
+                    continue
+                p = os.path.join(dp, name)
+                try:
+                    if os.path.getsize(p) > 2_000_000:
+                        continue
+                    d = json.load(open(p, encoding="utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                stack = [d]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, dict):
+                        for k, v in cur.items():
+                            if isinstance(v, str) and len(v) >= 16 and "key" in k.lower():
+                                if v not in cands:
+                                    cands.append(v)
+                            stack.append(v)
+                    elif isinstance(cur, list):
+                        stack.extend(cur)
+    for c in cands:
+        code, _ = strata_req("GET", "/v1/models", key=c, timeout=5)
+        if code == 200:
+            _key_cache.update(key=c, at=time.time())
+            return c
+    return None
+
+def strata_req(method, path, body=None, key="auto", timeout=30):
+    if key == "auto":
+        key = find_strata_key()
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(
+        STRATA + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            try:
+                return r.status, json.loads(raw)
+            except Exception:
+                return r.status, {"raw": raw[:2000]}
+    except urllib.error.HTTPError as e:
+        return e.code, {"error": e.read().decode("utf-8", "replace")[:1000]}
+    except Exception as e:
+        return None, {"error": f"{type(e).__name__}: {e}"}
+
+# ---------------------------------------------------------------- web app
+APP_HTML = r"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020"><link rel="manifest" href="/manifest.webmanifest">
+<title>Strata Link</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:radial-gradient(120% 90% at 20% 0%,#243b6b,#0b1020 60%);color:#eef2ff;min-height:100dvh;display:flex;flex-direction:column}
+header{padding:14px 16px;display:flex;align-items:center;gap:10px;backdrop-filter:blur(14px);background:rgba(255,255,255,.06);border-bottom:1px solid rgba(255,255,255,.12);position:sticky;top:0}
+h1{font-size:18px;margin:0;flex:1}.pill{font-size:12px;padding:4px 10px;border-radius:99px;background:rgba(255,255,255,.12)}
+.pill.ok{background:rgba(52,211,153,.25)}.pill.ng{background:rgba(248,113,113,.25)}
+#log{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:88%;padding:10px 13px;border-radius:18px;line-height:1.55;white-space:pre-wrap;word-break:break-word;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.1)}
+.me{align-self:flex-end;background:rgba(96,165,250,.35)}.sys{align-self:center;font-size:12px;opacity:.75;background:none;border:none}
+.bar{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(10,14,28,.75);backdrop-filter:blur(14px)}
+textarea{flex:1;border-radius:16px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);color:inherit;padding:11px;font-size:16px;resize:none;max-height:120px}
+button{border:none;border-radius:16px;padding:0 16px;background:#60a5fa;color:#06101f;font-weight:700;font-size:15px}
+button.ghost{background:rgba(255,255,255,.12);color:inherit;font-weight:600;padding:8px 12px;font-size:13px}
+.row{display:flex;gap:8px;padding:8px 12px;flex-wrap:wrap;align-items:center;font-size:13px}
+input[type=number]{width:64px;background:rgba(255,255,255,.08);color:inherit;border:1px solid rgba(255,255,255,.18);border-radius:10px;padding:6px}
+#pair{margin:auto;text-align:center;padding:24px}#pair input{font-size:28px;letter-spacing:8px;text-align:center;width:220px;padding:12px;border-radius:16px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:inherit}
+.hidden{display:none!important}
+</style></head><body>
+<header><h1>☀️ Strata Link</h1><span id="st" class="pill">確認中</span></header>
+<div id="pair" class="hidden"><p>PCの画面に出ている<br>6桁のペアリングコードを入れて</p>
+<input id="code" inputmode="numeric" maxlength="6" placeholder="000000"><br><br>
+<button id="pairbtn" style="padding:12px 28px">接続する</button></div>
+<main id="main" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+<div class="row"><span id="model">model: -</span>
+<button class="ghost" id="load">モデル読込</button><button class="ghost" id="unload">解放</button>
+<button class="ghost" id="clear">履歴クリア</button></div>
+<div class="row"><label>温度 <input type="number" id="temp" step="0.1" min="0" max="2" value="0.7"></label>
+<label>最大token <input type="number" id="maxt" step="256" min="64" max="32768" value="2048"></label>
+<span id="speed"></span></div>
+<div id="log"></div>
+<div class="bar"><textarea id="inp" rows="1" placeholder="家のStrataに聞く…"></textarea><button id="send">送信</button></div>
+</main><script>
+const $=id=>document.getElementById(id);let history=[],model=null,busy=false;
+function add(t,cls){const d=document.createElement('div');d.className='msg '+(cls||'');d.textContent=t;$('log').appendChild(d);$('log').scrollTop=1e9;return d}
+async function api(p,opt){const r=await fetch(p,opt);if(r.status===401){$('pair').classList.remove('hidden');$('main').classList.add('hidden');throw new Error('pair')}return r}
+async function status(){try{const r=await api('/api/status');const j=await r.json();
+ $('main').classList.remove('hidden');$('pair').classList.add('hidden');
+ const ok=j.strata_ok;$('st').textContent=ok?(j.loaded?'稼働中':'接続OK・未読込'):'Strata停止中';
+ $('st').className='pill '+(ok?'ok':'ng');model=j.model;$('model').textContent='model: '+(model||'-');
+}catch(e){if(e.message!=='pair'){$('st').textContent='PCに届かない';$('st').className='pill ng'}}}
+$('pairbtn').onclick=async()=>{const r=await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('code').value})});
+ if(r.ok){status()}else alert('コードが違うみたい')};
+async function act(p,label){add(label+'…','sys');const r=await api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+ add(label+'結果: '+r.status,'sys');status()}
+$('load').onclick=()=>act('/api/load','モデル読込');$('unload').onclick=()=>act('/api/unload','モデル解放');
+$('clear').onclick=()=>{history=[];$('log').innerHTML='';add('履歴をクリアしたよ','sys')};
+async function send(){if(busy)return;const t=$('inp').value.trim();if(!t)return;$('inp').value='';busy=true;
+ add(t,'me');history.push({role:'user',content:t});const out=add('…');let text='';const t0=performance.now();
+ try{const r=await api('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({messages:history,temperature:parseFloat($('temp').value),max_tokens:parseInt($('maxt').value)})});
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+  while(true){const{done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+   let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);
+    if(line.startsWith('data:')){const s=line.slice(5).trim();if(s==='[DONE]')continue;
+     try{const j=JSON.parse(s);const d=j.choices?.[0]?.delta?.content||'';text+=d;out.textContent=text||'…';
+      $('log').scrollTop=1e9;
+      if(j.usage?.completion_tokens){const dt=(performance.now()-t0)/1000;
+       $('speed').textContent=(j.usage.completion_tokens/dt).toFixed(1)+' tok/s (全体込み)'}}catch(e){}}}}
+  history.push({role:'assistant',content:text});
+ }catch(e){out.textContent='エラー: '+e.message}busy=false;status()}
+$('send').onclick=send;$('inp').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
+status();setInterval(status,15000);
+</script></body></html>"""
+
+MANIFEST = {"name": "Strata Link", "short_name": "Strata Link", "start_url": "/",
+            "display": "standalone", "background_color": "#0b1020", "theme_color": "#0b1020",
+            "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]}
+ICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+        '<rect width="100" height="100" rx="22" fill="#0b1020"/>'
+        '<circle cx="50" cy="58" r="20" fill="#fbbf24"/>'
+        '<rect x="8" y="58" width="84" height="34" fill="#0b1020"/></svg>')
+SW = "self.addEventListener('fetch',e=>{});"
+
+# ---------------------------------------------------------------- server
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def authed(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        if "sl_token" in c and secrets.compare_digest(c["sl_token"].value, CFG["token"]):
+            return True
+        auth = self.headers.get("Authorization", "")
+        return auth.startswith("Bearer ") and secrets.compare_digest(auth[7:], CFG["token"])
+
+    def send_bytes(self, code, body, ctype="application/json", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        if self.path == "/":
+            return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
+        if self.path == "/manifest.webmanifest":
+            return self.send_bytes(200, MANIFEST, "application/manifest+json")
+        if self.path == "/icon.svg":
+            return self.send_bytes(200, ICON, "image/svg+xml")
+        if self.path == "/sw.js":
+            return self.send_bytes(200, SW, "text/javascript")
+        if not self.authed():
+            return self.send_bytes(401, {"error": "pairing required"})
+        if self.path == "/api/status":
+            hc, health = strata_req("GET", "/health", key=None, timeout=5)
+            mc, models = strata_req("GET", "/v1/models", timeout=5)
+            model = None
+            try:
+                model = models["data"][0]["id"]
+            except Exception:
+                pass
+            loaded = None
+            if isinstance(health, dict):
+                loaded = health.get("loaded", health.get("model_loaded"))
+            return self.send_bytes(200, {"strata_ok": hc == 200, "loaded": loaded,
+                                         "model": model, "health": health})
+        return self.send_bytes(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path == "/api/pair":
+            body = self.read_json()
+            if secrets.compare_digest(str(body.get("code", "")), CFG["pair_code"]):
+                return self.send_bytes(200, {"ok": True}, extra={
+                    "Set-Cookie": f"sl_token={CFG['token']}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"})
+            time.sleep(1)  # slow down guessing
+            return self.send_bytes(403, {"error": "bad code"})
+        if not self.authed():
+            return self.send_bytes(401, {"error": "pairing required"})
+        if self.path in ("/api/load", "/api/unload"):
+            self.read_json()
+            path = "/load" if self.path == "/api/load" else "/unload?wait=60"
+            code, resp = strata_req("POST", path, {}, timeout=600)
+            return self.send_bytes(code or 502, resp)
+        if self.path == "/api/chat":
+            body = self.read_json()
+            mc, models = strata_req("GET", "/v1/models", timeout=5)
+            model = body.get("model")
+            if not model:
+                try:
+                    model = models["data"][0]["id"]
+                except Exception:
+                    return self.send_bytes(502, {"error": "no model from Strata", "detail": models})
+            payload = {"model": model, "messages": body.get("messages", []),
+                       "temperature": body.get("temperature", 0.7),
+                       "max_tokens": body.get("max_tokens", 2048),
+                       "stream": True, "stream_options": {"include_usage": True}}
+            key = find_strata_key()
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            req = urllib.request.Request(STRATA + "/v1/chat/completions",
+                                         data=json.dumps(payload).encode(), headers=headers)
+            try:
+                upstream = urllib.request.urlopen(req, timeout=900)
+            except urllib.error.HTTPError as e:
+                return self.send_bytes(e.code, {"error": e.read().decode("utf-8", "replace")[:1000]})
+            except Exception as e:
+                return self.send_bytes(502, {"error": f"{type(e).__name__}: {e}"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            try:
+                while True:
+                    chunk = upstream.read(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        return self.send_bytes(404, {"error": "not found"})
+
+def local_ips():
+    ips = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+if __name__ == "__main__":
+    print("=" * 56)
+    print(" Strata Link 起動中")
+    print(f" ペアリングコード: {CFG['pair_code']}")
+    print(" スマホ（Tailscale接続済み）で開くURL:")
+    for ip in local_ips():
+        tag = "  <- Tailscale" if ip.startswith("100.") else "  (自宅Wi-Fi用)"
+        print(f"   http://{ip}:{PORT}/{tag}")
+    print(f"   http://127.0.0.1:{PORT}/  (このPC用)")
+    print(" 注意: ルーターのポート開放はしないで。外からはTailscale経由だけ。")
+    print("=" * 56)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
