@@ -25,8 +25,28 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else HERE
 CONFIG = os.path.join(APP_DIR, "strata-link-config.json")
 STRATA = os.environ.get("STRATA_BASE", "http://127.0.0.1:18500")
+# Strata's desktop app serves its own UI here; the engine (18500) may not.
+STRATA_UI = os.environ.get("STRATA_UI_BASE", "http://127.0.0.1:8791")
 PORT = int(os.environ.get("STRATA_LINK_PORT", "18501"))
-VERSION = "0.2.0"  # replaced by CI with the release version
+VERSION = "0.3.0"  # replaced by CI with the release version
+UPDATE_REPO = "asanosomain-bot/Strata-link"
+
+def log(*args):
+    """Quiet logging: windowed exe has no console, so never rely on print."""
+    msg = " ".join(str(a) for a in args)
+    try:
+        if sys.stdout:
+            print(msg, flush=True)
+    except Exception:
+        pass
+    try:
+        p = os.path.join(APP_DIR, "strata-link.log")
+        if os.path.exists(p) and os.path.getsize(p) > 200_000:
+            os.replace(p, p + ".old")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------- config
 def load_config():
@@ -321,11 +341,19 @@ class H(BaseHTTPRequestHandler):
         return self.send_bytes(404, {"error": "not found"})
 
     UI_BASE = None  # detected: desktop app host (8791) or engine server
+    UI_CHECKED_AT = 0.0
 
     def ui_base(self):
-        if type(self).UI_BASE:
+        # Prefer the desktop app UI (8791) and re-check periodically: if it
+        # was down at first access we may have cached the engine instead,
+        # and the phone would keep seeing the wrong screen forever.
+        now = time.time()
+        if type(self).UI_BASE == STRATA_UI and now - type(self).UI_CHECKED_AT < 60:
             return type(self).UI_BASE
-        for base in ("http://127.0.0.1:8791", STRATA):
+        if type(self).UI_BASE and now - type(self).UI_CHECKED_AT < 15:
+            return type(self).UI_BASE
+        type(self).UI_CHECKED_AT = now
+        for base in (STRATA_UI, STRATA):
             try:
                 req = urllib.request.Request(base + "/",
                                              headers={"Host": "localhost"})
@@ -336,6 +364,7 @@ class H(BaseHTTPRequestHandler):
                     return base
             except Exception:
                 continue
+        type(self).UI_BASE = None
         return None
 
     def proxy(self, parsed, body=None):
@@ -462,16 +491,111 @@ def local_ips():
         pass
     return ips
 
+# ---------------------------------------------------------------- auto-update
+def _ver_tuple(v):
+    try:
+        return tuple(int(x) for x in v.strip().lstrip("v").split("."))
+    except Exception:
+        return (0,)
+
+def check_for_update():
+    """Frozen exe only: if GitHub has a newer release, swap and restart.
+
+    Runs in a background thread so startup is never blocked; any failure
+    (offline, rate limit, bad asset) just leaves the current version running.
+    Disable with STRATA_LINK_NO_UPDATE=1 or --no-update.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    if os.environ.get("STRATA_LINK_NO_UPDATE") or "--no-update" in sys.argv:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest",
+            headers={"Accept": "application/vnd.github+json",
+                     "User-Agent": f"StrataLink/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            rel = json.load(r)
+        tag = rel.get("tag_name", "")
+        if _ver_tuple(tag) <= _ver_tuple(VERSION):
+            return
+        asset = next((a for a in rel.get("assets", [])
+                      if a.get("name") == "StrataLink.exe"), None)
+        if not asset:
+            return
+        log(f"update {VERSION} -> {tag}: downloading")
+        exe = os.path.abspath(sys.executable)
+        new = exe + ".new"
+        req = urllib.request.Request(asset["browser_download_url"],
+                                     headers={"User-Agent": f"StrataLink/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(new, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                f.write(chunk)
+        # Sanity: a real PyInstaller exe is several MB and starts with MZ.
+        if os.path.getsize(new) < 1_000_000 or open(new, "rb").read(2) != b"MZ":
+            os.remove(new); log("update aborted: bad download"); return
+        old = exe + ".old"
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+        os.replace(exe, old)      # running exe can be renamed on Windows
+        os.replace(new, exe)
+        log(f"update {tag} installed, restarting")
+        subprocess.Popen([exe] + sys.argv[1:], close_fds=True)
+        os._exit(0)
+    except Exception as e:
+        log(f"update check skipped: {type(e).__name__}: {e}")
+
+# ---------------------------------------------------------------- tray icon
+def run_tray(server):
+    """Quiet task-tray presence (pystray if bundled); no window, no console."""
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except Exception:
+        return  # dev / no tray available: server alone is fine
+    img = Image.new("RGBA", (64, 64), (11, 16, 32, 255))
+    d = ImageDraw.Draw(img)
+    d.ellipse([18, 14, 46, 42], fill=(251, 191, 36, 255))
+    d.rectangle([4, 36, 60, 60], fill=(11, 16, 32, 255))
+
+    def open_qr(icon, item):
+        webbrowser.open(f"http://127.0.0.1:{PORT}/qr")
+
+    def quit_app(icon, item):
+        icon.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    icon = pystray.Icon("StrataLink", img, f"Strata Link v{VERSION}",
+                        menu=pystray.Menu(
+                            pystray.MenuItem("QRコードを表示", open_qr, default=True),
+                            pystray.MenuItem("終了", quit_app)))
+    threading.Thread(target=icon.run, daemon=True).start()
+
 if __name__ == "__main__":
-    print("=" * 56)
-    print(" Strata Link 起動中")
-    print(f" ペアリングコード: {CFG['pair_code']}")
-    print(" スマホ（Tailscale接続済み）で開くURL:")
-    for ip in local_ips():
-        tag = "  <- Tailscale" if ip.startswith("100.") else "  (自宅Wi-Fi用)"
-        print(f"   http://{ip}:{PORT}/{tag}")
-    print(f"   http://127.0.0.1:{PORT}/  (このPC用)")
-    print(" 注意: ルーターのポート開放はしないで。外からはTailscale経由だけ。")
-    print(f" QR接続ページ: http://127.0.0.1:{PORT}/qr （トレイアイコンからも開ける）")
-    print("=" * 56)
-    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    # Clean up the previous exe left by a self-update.
+    if getattr(sys, "frozen", False):
+        try:
+            os.remove(os.path.abspath(sys.executable) + ".old")
+        except OSError:
+            pass
+    log(f"Strata Link v{VERSION} starting on port {PORT} "
+        f"(pair code {CFG['pair_code']}, QR: http://127.0.0.1:{PORT}/qr)")
+    server = None
+    for _ in range(20):  # wait out the old process during update restart
+        try:
+            server = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+            break
+        except OSError:
+            time.sleep(0.5)
+    if server is None:
+        log("port already in use; another Strata Link is probably running")
+        sys.exit(0)
+    threading.Thread(target=check_for_update, daemon=True).start()
+    run_tray(server)
+    # No console window, no browser auto-open: tray icon only.
+    server.serve_forever()

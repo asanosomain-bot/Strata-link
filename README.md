@@ -76,3 +76,15 @@ Androidアプリ ──Tailscale（暗号化VPN）──> PCのStrata Link ─�
   button, text/code files can be attached, history persists on the phone.
 - QR generation uses the bundled [segno](https://github.com/heuer/segno)
   library (BSD license, see `pc/segno/LICENSE`).
+
+## v0.3
+
+- **Quiet tray app**: the exe opens no console and no browser window; it
+  lives in the task tray (right-click -> QRコードを表示 / 終了).
+- **Strata UI by default**: after pairing, the phone lands directly on
+  Strata's own UI (desktop app host on port 8791, re-checked periodically
+  so a late-starting Strata still takes over). The lightweight Link UI
+  remains at `/link` as a fallback.
+- **Self-update**: on startup the exe checks the latest GitHub release and,
+  if newer, downloads, swaps itself and restarts. Disable with
+  `STRATA_LINK_NO_UPDATE=1` or `--no-update`.
