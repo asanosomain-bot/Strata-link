@@ -64,3 +64,15 @@ Androidアプリ ──Tailscale（暗号化VPN）──> PCのStrata Link ─�
 - 「PCに届かない」→ PCとスマホ両方でTailscaleがONか、PCがスリープしていないか確認。
 - 「Strata停止中」→ PCでStrata本体が起動しているか確認。
 - 「接続OK・未読込」→ アプリの「モデル読込」を押す（数十秒かかる）。
+
+## v0.2
+
+- **QR pairing**: starting the PC side opens a QR page; scan it with the phone
+  camera and you are connected. The QR is one-time (rotates after use).
+- **Strata UI as-is**: the "Strata画面そのまま" button reverse-proxies
+  Strata's own web UI/API through the authenticated link.
+- **Long output**: default max tokens 8192 (up to 131072), auto-continues
+  when generation hits the length limit, code blocks render with a copy
+  button, text/code files can be attached, history persists on the phone.
+- QR generation uses the bundled [segno](https://github.com/heuer/segno)
+  library (BSD license, see `pc/segno/LICENSE`).

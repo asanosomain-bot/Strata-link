@@ -10,7 +10,7 @@ PC side only. Stdlib only (Windows Python 3.10+).
   Do NOT port-forward this to the public internet.
 """
 import json, os, secrets, socket, sys, threading, time
-import urllib.request, urllib.error
+import urllib.request, urllib.error, urllib.parse, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie
 
@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, "strata-link-config.json")
 STRATA = os.environ.get("STRATA_BASE", "http://127.0.0.1:18500")
 PORT = int(os.environ.get("STRATA_LINK_PORT", "18501"))
+VERSION = "0.2.0"
 
 # ---------------------------------------------------------------- config
 def load_config():
@@ -36,6 +37,25 @@ def load_config():
     return cfg
 
 CFG = load_config()
+
+def rotate_pair_code():
+    CFG["pair_code"] = f"{secrets.randbelow(1000000):06d}"
+    json.dump(CFG, open(CONFIG, "w", encoding="utf-8"), indent=2)
+
+def qr_svg(url):
+    sys.path.insert(0, HERE)
+    import segno
+    q = segno.make(url, error="m")
+    rows = list(q.matrix)
+    n = len(rows); quiet = 4; size = n + quiet * 2
+    rects = []
+    for y, row in enumerate(rows):
+        for x, v in enumerate(row):
+            if v:
+                rects.append(f'<rect x="{x+quiet}" y="{y+quiet}" width="1" height="1"/>')
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+            f'style="width:min(78vw,360px);background:#fff;border-radius:16px">'
+            f'<g fill="#000">{"".join(rects)}</g></svg>')
 
 # ---------------------------------------------------------------- strata key
 _key_cache = {"key": None, "at": 0}
@@ -134,12 +154,13 @@ input[type=number]{width:64px;background:rgba(255,255,255,.08);color:inherit;bor
 <main id="main" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
 <div class="row"><span id="model">model: -</span>
 <button class="ghost" id="load">モデル読込</button><button class="ghost" id="unload">解放</button>
-<button class="ghost" id="clear">履歴クリア</button></div>
+<button class="ghost" id="clear">履歴クリア</button><button class="ghost" id="strataui">Strata画面そのまま</button></div>
 <div class="row"><label>温度 <input type="number" id="temp" step="0.1" min="0" max="2" value="0.7"></label>
-<label>最大token <input type="number" id="maxt" step="256" min="64" max="32768" value="2048"></label>
+<label>最大token <input type="number" id="maxt" step="256" min="64" max="131072" value="8192"></label>
 <span id="speed"></span></div>
 <div id="log"></div>
-<div class="bar"><textarea id="inp" rows="1" placeholder="家のStrataに聞く…"></textarea><button id="send">送信</button></div>
+<div class="row"><label class="ghost" style="padding:8px 12px;border-radius:16px;background:rgba(255,255,255,.12);cursor:pointer">ファイル添付<input type="file" id="file" class="hidden" accept=".txt,.md,.py,.js,.ts,.html,.css,.json,.csv,.c,.cpp,.h,.rs,.go,.java,.gd,.cs"></label><span id="chars"></span><button class="ghost" id="dl">最後の回答を保存</button></div>
+<div class="bar"><textarea id="inp" rows="2" placeholder="家のStrataに聞く…（長文OK）"></textarea><button id="send">送信</button></div>
 </main><script>
 const $=id=>document.getElementById(id);let history=[],model=null,busy=false;
 function add(t,cls){const d=document.createElement('div');d.className='msg '+(cls||'');d.textContent=t;$('log').appendChild(d);$('log').scrollTop=1e9;return d}
@@ -154,20 +175,41 @@ $('pairbtn').onclick=async()=>{const r=await fetch('/api/pair',{method:'POST',he
 async function act(p,label){add(label+'…','sys');const r=await api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
  add(label+'結果: '+r.status,'sys');status()}
 $('load').onclick=()=>act('/api/load','モデル読込');$('unload').onclick=()=>act('/api/unload','モデル解放');
-$('clear').onclick=()=>{history=[];$('log').innerHTML='';add('履歴をクリアしたよ','sys')};
-async function send(){if(busy)return;const t=$('inp').value.trim();if(!t)return;$('inp').value='';busy=true;
+$('clear').onclick=()=>{history=[];saveHist();$('log').innerHTML='';add('履歴をクリアしたよ','sys')};
+function esc(t){return t.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function render(el,t){let h=esc(t).replace(/```(\w*)\n([\s\S]*?)(```|$)/g,(m,l,c)=>'<pre style="overflow:auto;background:rgba(0,0,0,.45);padding:10px;border-radius:12px;font-size:13px"><code>'+c+'</code></pre><button class="ghost" onclick="navigator.clipboard.writeText(this.previousElementSibling.innerText)">コードをコピー</button>');
+ h=h.replace(/`([^`]+)`/g,'<code style="background:rgba(0,0,0,.4);padding:1px 5px;border-radius:6px">$1</code>');
+ h=h.replace(/^### (.*)$/gm,'<b>$1</b>').replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');
+ el.innerHTML=h;$('log').scrollTop=1e9}
+function saveHist(){try{localStorage.setItem('sl_hist',JSON.stringify(history.slice(-40)))}catch(e){}}
+try{history=JSON.parse(localStorage.getItem('sl_hist')||'[]');
+ for(const m of history){const d=add('',m.role==='user'?'me':'');render(d,m.content)}}catch(e){}
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;const t=await f.text();
+ $('inp').value+=($('inp').value?'\n':'')+'--- '+f.name+' ---\n'+t;updChars()};
+function updChars(){$('chars').textContent=$('inp').value.length?$('inp').value.length+'文字':''}
+$('inp').addEventListener('input',updChars);
+$('dl').onclick=()=>{const last=[...history].reverse().find(m=>m.role==='assistant');if(!last)return;
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([last.content],{type:'text/plain'}));
+ a.download='strata-answer.txt';a.click()};
+$('strataui').onclick=()=>{location.href='/s/'};
+async function send(){if(busy)return;const t=$('inp').value.trim();if(!t)return;$('inp').value='';updChars();busy=true;
  add(t,'me');history.push({role:'user',content:t});const out=add('…');let text='';const t0=performance.now();
- try{const r=await api('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({messages:history,temperature:parseFloat($('temp').value),max_tokens:parseInt($('maxt').value)})});
-  const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+ try{for(let round=0;round<8;round++){
+  const r=await api('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({messages:history,temperature:parseFloat($('temp').value),max_tokens:parseInt($('maxt').value)})});
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf='',finish=null,roundText='';
   while(true){const{done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
    let i;while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+1);
-    if(line.startsWith('data:')){const s=line.slice(5).trim();if(s==='[DONE]')continue;
-     try{const j=JSON.parse(s);const d=j.choices?.[0]?.delta?.content||'';text+=d;out.textContent=text||'…';
-      $('log').scrollTop=1e9;
+    if(line.startsWith('data:')){const ss=line.slice(5).trim();if(ss==='[DONE]')continue;
+     try{const j=JSON.parse(ss);const d=j.choices?.[0]?.delta?.content||'';roundText+=d;text+=d;render(out,text);
+      finish=j.choices?.[0]?.finish_reason||finish;
       if(j.usage?.completion_tokens){const dt=(performance.now()-t0)/1000;
        $('speed').textContent=(j.usage.completion_tokens/dt).toFixed(1)+' tok/s (全体込み)'}}catch(e){}}}}
-  history.push({role:'assistant',content:text});
+  if(finish!=='length')break;
+  add('長文のため続きを生成中…','sys');
+  history.push({role:'assistant',content:roundText},{role:'user',content:'続きをそのまま書いて。繰り返しなしで。'});
+ }
+  history.push({role:'assistant',content:text});saveHist();
  }catch(e){out.textContent='エラー: '+e.message}busy=false;status()}
 $('send').onclick=send;$('inp').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js');
@@ -216,6 +258,33 @@ class H(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/pair":
+            code = urllib.parse.parse_qs(parsed.query).get("code", [""])[0]
+            if secrets.compare_digest(code, CFG["pair_code"]):
+                rotate_pair_code()  # QR is one-time
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie",
+                    f"sl_token={CFG['token']}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax")
+                self.end_headers(); return
+            return self.send_bytes(403, "コードが古いみたい。PCのQRを読み直して。", "text/plain; charset=utf-8")
+        if parsed.path == "/qr":
+            if self.client_address[0] not in ("127.0.0.1", "::1") and not self.authed():
+                return self.send_bytes(403, {"error": "QR page is PC-local only"})
+            blocks = []
+            ips = local_ips() or ["127.0.0.1"]
+            for ip in ips:
+                url = f"http://{ip}:{PORT}/pair?code={CFG['pair_code']}"
+                tag = "Tailscale（どこからでも）" if ip.startswith("100.") else "自宅Wi-Fi用"
+                blocks.append(f"<h2>{tag}</h2>{qr_svg(url)}<p>{url}</p>")
+            html = ("<!doctype html><meta charset=utf-8><title>Strata Link QR</title>"
+                    "<body style='font-family:system-ui;text-align:center;background:#0b1020;color:#eef2ff;padding:24px'>"
+                    "<h1>☀️ Strata Link</h1><p>スマホのカメラでQRを通すだけで接続できるよ。"
+                    "QRは1回使い切り。</p>" + "".join(blocks) + "</body>")
+            return self.send_bytes(200, html, "text/html; charset=utf-8")
+        if parsed.path.startswith("/s/") or parsed.path == "/s":
+            return self.proxy(parsed)
         if self.path == "/":
             return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
         if self.path == "/manifest.webmanifest":
@@ -241,10 +310,64 @@ class H(BaseHTTPRequestHandler):
                                          "model": model, "health": health})
         return self.send_bytes(404, {"error": "not found"})
 
+    def proxy(self, parsed, body=None):
+        """Authenticated reverse proxy to Strata's own web UI/API, as-is."""
+        if not self.authed():
+            return self.send_bytes(401, {"error": "pairing required"})
+        path = parsed.path[2:] or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        key = find_strata_key()
+        headers = {"Accept-Encoding": "identity"}
+        for h in ("Content-Type", "Accept"):
+            if self.headers.get(h):
+                headers[h] = self.headers[h]
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(STRATA + path, method=self.command,
+                                     data=body, headers=headers)
+        try:
+            up = urllib.request.urlopen(req, timeout=900)
+            code, hdrs, stream = up.status, up.headers, up
+        except urllib.error.HTTPError as e:
+            code, hdrs, stream = e.code, e.headers, e
+        except Exception as e:
+            return self.send_bytes(502, {"error": f"Strataに届かない: {type(e).__name__}"})
+        ctype = hdrs.get("Content-Type", "application/octet-stream")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        if hdrs.get("Location"):
+            loc = hdrs["Location"]
+            if loc.startswith("/"):
+                loc = "/s" + loc
+            self.send_header("Location", loc)
+        self.end_headers()
+        try:
+            if any(t in ctype for t in ("text/html", "javascript", "text/css")):
+                data = stream.read().decode("utf-8", "replace")
+                data = data.replace('"/', '"/s/').replace("'/", "'/s/").replace("(/", "(/s/")
+                data = data.replace("/s/s/", "/s/")
+                if "text/html" in ctype and "<head" in data:
+                    data = data.replace("<head", '<head><base href="/s/">', 1)
+                self.wfile.write(data.encode())
+            else:
+                while True:
+                    chunk = stream.read(16384)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith("/s/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.proxy(parsed, self.rfile.read(n) if n else None)
         if self.path == "/api/pair":
             body = self.read_json()
             if secrets.compare_digest(str(body.get("code", "")), CFG["pair_code"]):
+                rotate_pair_code()
                 return self.send_bytes(200, {"ok": True}, extra={
                     "Set-Cookie": f"sl_token={CFG['token']}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"})
             time.sleep(1)  # slow down guessing
@@ -318,5 +441,8 @@ if __name__ == "__main__":
         print(f"   http://{ip}:{PORT}/{tag}")
     print(f"   http://127.0.0.1:{PORT}/  (このPC用)")
     print(" 注意: ルーターのポート開放はしないで。外からはTailscale経由だけ。")
+    print(f" QR接続ページ: http://127.0.0.1:{PORT}/qr （自動で開く）")
+    if not os.environ.get("STRATA_LINK_NO_BROWSER"):
+        threading.Timer(1.0, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}/qr")).start()
     print("=" * 56)
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
