@@ -157,7 +157,7 @@ input[type=number]{width:64px;background:rgba(255,255,255,.08);color:inherit;bor
 <main id="main" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
 <div class="row"><span id="model">model: -</span>
 <button class="ghost" id="load">モデル読込</button><button class="ghost" id="unload">解放</button>
-<button class="ghost" id="clear">履歴クリア</button><button class="ghost" id="strataui">Strata画面そのまま</button></div>
+<button class="ghost" id="clear">履歴クリア</button></div>
 <div class="row"><label>温度 <input type="number" id="temp" step="0.1" min="0" max="2" value="0.7"></label>
 <label>最大token <input type="number" id="maxt" step="256" min="64" max="131072" value="8192"></label>
 <span id="speed"></span></div>
@@ -194,7 +194,6 @@ $('inp').addEventListener('input',updChars);
 $('dl').onclick=()=>{const last=[...history].reverse().find(m=>m.role==='assistant');if(!last)return;
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([last.content],{type:'text/plain'}));
  a.download='strata-answer.txt';a.click()};
-$('strataui').onclick=()=>{location.href='/s/'};
 async function send(){if(busy)return;const t=$('inp').value.trim();if(!t)return;$('inp').value='';updChars();busy=true;
  add(t,'me');history.push({role:'user',content:t});const out=add('…');let text='';const t0=performance.now();
  try{for(let round=0;round<8;round++){
@@ -288,7 +287,24 @@ class H(BaseHTTPRequestHandler):
             return self.send_bytes(200, html, "text/html; charset=utf-8")
         if parsed.path.startswith("/s/") or parsed.path == "/s":
             return self.proxy(parsed)
-        if self.path == "/":
+        if parsed.path == "/link":
+            return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
+        if parsed.path == "/":
+            if not self.authed():
+                return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
+            # Default screen = Strata's own UI. Fall back to the Link UI
+            # only if Strata does not serve a web page at its root.
+            try:
+                key = find_strata_key()
+                hdrs = {"Authorization": "Bearer " + key} if key else {}
+                up = urllib.request.urlopen(
+                    urllib.request.Request(STRATA + "/", headers=hdrs), timeout=10)
+                ctype = up.headers.get("Content-Type", "")
+                up.close()
+                if "text/html" in ctype:
+                    return self.proxy(urllib.parse.urlparse("/s/"))
+            except Exception:
+                pass
             return self.send_bytes(200, APP_HTML, "text/html; charset=utf-8")
         if self.path == "/manifest.webmanifest":
             return self.send_bytes(200, MANIFEST, "application/manifest+json")
