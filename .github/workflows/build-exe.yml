@@ -1,0 +1,49 @@
+name: Build Windows exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build StrataLink.exe
+        working-directory: pc
+        run: >
+          pyinstaller --onefile --console --name StrataLink
+          --collect-submodules segno
+          strata_link.py
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $env:STRATA_LINK_NO_BROWSER = "1"
+          $env:STRATA_LINK_PORT = "18597"
+          $p = Start-Process -FilePath pc/dist/StrataLink.exe -PassThru
+          Start-Sleep -Seconds 4
+          try {
+            $r = Invoke-WebRequest -Uri http://127.0.0.1:18597/qr -UseBasicParsing
+            if ($r.Content -notmatch "<svg") { throw "QR page missing svg" }
+            Write-Host "smoke ok"
+          } finally {
+            Stop-Process -Id $p.Id -Force
+          }
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2.${{ github.run_number }}
+          name: Strata Link v0.2.${{ github.run_number }}
+          body: |
+            Download StrataLink.exe and double-click it. A QR page opens;
+            scan it with your phone (Tailscale on both devices, same account).
+          files: pc/dist/StrataLink.exe
