@@ -20,7 +20,10 @@ except Exception:
     pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.join(HERE, "strata-link-config.json")
+# When frozen into StrataLink.exe, keep config next to the exe (not in the
+# temp extraction dir), so pairing survives restarts.
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else HERE
+CONFIG = os.path.join(APP_DIR, "strata-link-config.json")
 STRATA = os.environ.get("STRATA_BASE", "http://127.0.0.1:18500")
 PORT = int(os.environ.get("STRATA_LINK_PORT", "18501"))
 VERSION = "0.2.0"
