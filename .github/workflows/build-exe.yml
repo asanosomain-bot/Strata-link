@@ -16,34 +16,48 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install PyInstaller
-        run: pip install pyinstaller
+      - name: Install build deps
+        run: pip install pyinstaller pystray pillow
+      - name: Stamp version
+        shell: pwsh
+        run: |
+          $v = "0.3.${{ github.run_number }}"
+          (Get-Content pc/strata_link.py -Raw) -replace 'VERSION = "[^"]+"', "VERSION = `"$v`"" |
+            Set-Content pc/strata_link.py -NoNewline
+          Write-Host "version $v"
       - name: Build StrataLink.exe
         working-directory: pc
         run: >
-          pyinstaller --onefile --console --name StrataLink
+          pyinstaller --onefile --noconsole --name StrataLink
           --collect-submodules segno
+          --hidden-import pystray._win32
           strata_link.py
       - name: Smoke test
         shell: pwsh
         run: |
-          $env:STRATA_LINK_NO_BROWSER = "1"
           $env:STRATA_LINK_PORT = "18597"
+          $env:STRATA_LINK_NO_UPDATE = "1"
           $p = Start-Process -FilePath pc/dist/StrataLink.exe -PassThru
           Start-Sleep -Seconds 4
           try {
+            if ($p.HasExited) { throw "exe exited early" }
+            if ($p.MainWindowHandle -ne 0) { throw "exe opened a window" }
             $r = Invoke-WebRequest -Uri http://127.0.0.1:18597/qr -UseBasicParsing
             if ($r.Content -notmatch "<svg") { throw "QR page missing svg" }
-            Write-Host "smoke ok"
+            Write-Host "smoke ok (no window, QR page served)"
           } finally {
-            Stop-Process -Id $p.Id -Force
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           }
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.${{ github.run_number }}
-          name: Strata Link v0.2.${{ github.run_number }}
+          tag_name: v0.3.${{ github.run_number }}
+          name: Strata Link v0.3.${{ github.run_number }}
           body: |
-            Download StrataLink.exe and double-click it. A QR page opens;
-            scan it with your phone (Tailscale on both devices, same account).
+            Download StrataLink.exe and double-click it. It stays quietly in
+            the task tray (no console, no browser window); right-click the
+            tray icon -> QR to pair your phone (Tailscale on both devices,
+            same account). After pairing, the phone opens Strata's own UI
+            by default. The exe checks GitHub on startup and updates itself
+            when a newer release exists.
           files: pc/dist/StrataLink.exe
